@@ -1,4 +1,4 @@
-# anacron-ui
+# anacron-tui
 
 A small TUI ([ratatui](https://ratatui.rs/)) to manage **per-user** [anacron](https://doc.ubuntu-fr.org/anacron) jobs: they run as you, with no `sudo`.
 
@@ -16,7 +16,16 @@ cargo run --release
    loginctl show-user "$USER" -p Linger   # should print Linger=yes
    ```
 
-Keys: `a` add, `e` edit, `d` delete, `r` run now, `t` install timer, `v` view file, `q` quit.
+Keys: `a` add, `e` edit, `d` delete, `r` run now, `o` edit script, `s` show script, `t` install timer, `v` view anacrontab, `q` quit.
+
+### Scripts
+
+Most jobs run a script. The script of a job is the first token in its command that is an existing file (`~`, `$HOME` and `${HOME}` are expanded).
+
+- `o` opens it in `$VISUAL` / `$EDITOR` (default `vi`), then returns to the TUI.
+- `s` shows its contents.
+- The script of the selected job is shown at the bottom of the job table.
+- File paths are clickable: they are emitted as [OSC 8 hyperlinks](https://gist.github.com/egmontkob/eb114294efbcd5adb1944c9f3cb5feda) to `file://…`. Ctrl+click (Cmd+click on macOS) them in terminals that support it, such as GNOME Terminal, Konsole, kitty, WezTerm, iTerm2 and Windows Terminal. Under tmux, add `set -ga terminal-features "*:hyperlinks"`. Clicking opens the file with your desktop's default application.
 
 ## Good to know
 
@@ -67,7 +76,7 @@ The trigger only has to call anacron regularly. anacron decides which jobs are d
 @hourly /usr/sbin/anacron -s -t $HOME/.anacron/anacrontab -S $HOME/.anacron/spool
 ```
 
-anacron-ui uses a systemd user timer because:
+anacron-tui uses a systemd user timer because:
 
 - anacron's output goes to the journal (`journalctl --user -u anacron-user.service`). With cron it is mailed through `MAILTO` or lost.
 - The TUI can read the timer's status (`systemctl --user is-active`).

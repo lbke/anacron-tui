@@ -1,4 +1,4 @@
-//! anacron-ui — a tiny TUI to manage a per-user anacrontab.
+//! anacron-tui — a tiny TUI to manage a per-user anacrontab.
 //!
 //! Files:
 //!   ~/.anacron/anacrontab   job table (anacrontab(5) format)
@@ -25,7 +25,7 @@ use ratatui::{
 };
 
 const DEFAULT_PREAMBLE: &str = "\
-# Per-user anacrontab, managed by anacron-ui
+# Per-user anacrontab, managed by anacron-tui
 # period(days|@monthly|@yearly)  delay(min)  job-id  command
 SHELL=/bin/bash
 PATH=/usr/local/bin:/usr/bin:/bin
@@ -186,6 +186,76 @@ fn run_job(spool: &Path, job: &Job) -> String {
     }
 }
 
+/// Files referenced by a command, in order: `(token as written, resolved path)`.
+/// Handles `~`, `$HOME`, `${HOME}`, quotes and redirections (`>>file`, `2>file`).
+/// Only tokens that resolve to an existing file are returned.
+fn command_files(cmd: &str) -> Vec<(String, PathBuf)> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    cmd.split_whitespace()
+        .filter_map(|tok| {
+            let shown = tok
+                .trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '>' | '<' | '&'))
+                .trim_matches(|c| matches!(c, '"' | '\'' | ';'));
+            let expanded = if let Some(rest) = shown.strip_prefix("~/") {
+                format!("{home}/{rest}")
+            } else {
+                shown.replace("${HOME}", &home).replace("$HOME", &home)
+            };
+            let path = PathBuf::from(expanded);
+            (!shown.is_empty() && path.is_absolute() && path.is_file()).then(|| (shown.to_string(), path))
+        })
+        .collect()
+}
+
+/// The script a job runs: the first existing file in its command.
+fn job_script(job: &Job) -> Option<PathBuf> {
+    command_files(&job.command).into_iter().next().map(|(_, p)| p)
+}
+
+fn file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for b in path.to_string_lossy().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => url.push(b as char),
+            _ => url.push_str(&format!("%{b:02X}")),
+        }
+    }
+    url
+}
+
+/// Turn every on-screen occurrence of `text` inside `area` into an OSC 8 hyperlink to `url`
+/// (Ctrl/Cmd+click in most terminals). Each cell is wrapped on its own so partial redraws
+/// keep the link; a shared `id` lets the terminal highlight the whole link on hover.
+fn hyperlink(buf: &mut ratatui::buffer::Buffer, area: Rect, text: &str, url: &str) {
+    use ratatui::buffer::CellDiffOption;
+    use std::num::NonZeroU16;
+    let chars: Vec<char> = text.chars().collect();
+    let area = area.intersection(buf.area);
+    if chars.is_empty() || (area.width as usize) < chars.len() {
+        return;
+    }
+    let id = url.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(b as u32));
+    for y in area.top()..area.bottom() {
+        let mut x = area.left();
+        while x as usize + chars.len() <= area.right() as usize {
+            let hit = chars.iter().enumerate().all(|(i, c)| {
+                let mut s = buf[(x + i as u16, y)].symbol().chars();
+                s.next() == Some(*c) && s.next().is_none()
+            });
+            if !hit {
+                x += 1;
+                continue;
+            }
+            for (i, c) in chars.iter().enumerate() {
+                buf[(x + i as u16, y)]
+                    .set_symbol(&format!("\x1b]8;id={id:x};{url}\x1b\\{c}\x1b]8;;\x1b\\"))
+                    .set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::MIN));
+            }
+            x += chars.len() as u16;
+        }
+    }
+}
+
 fn chrono_today() -> String {
     Command::new("date")
         .arg("+%Y%m%d")
@@ -210,6 +280,8 @@ struct App {
     status: String,
     timer: String,
     running: Option<mpsc::Receiver<(String, String)>>,
+    /// File to open in $EDITOR on the next loop iteration (needs the terminal).
+    edit_request: Option<PathBuf>,
 }
 
 const FIELD_NAMES: [&str; 4] = ["Period (days or @monthly)", "Delay (minutes)", "Job id", "Command"];
@@ -231,6 +303,7 @@ impl App {
             status: "Ready".into(),
             timer: timer_status(),
             running: None,
+            edit_request: None,
         }
     }
 
@@ -292,6 +365,20 @@ impl App {
                         title: self.paths.tab.display().to_string(),
                         text: fs::read_to_string(&self.paths.tab).unwrap_or_else(|_| "(not created yet)".into()),
                         scroll: 0,
+                    }
+                }
+                KeyCode::Char('o') | KeyCode::Char('s') => {
+                    let Some(i) = self.selected() else { return true };
+                    match job_script(&self.jobs[i]) {
+                        None => self.status = format!("No existing file found in the command of {}", self.jobs[i].id),
+                        Some(p) if code == KeyCode::Char('o') => self.edit_request = Some(p),
+                        Some(p) => {
+                            self.mode = Mode::Output {
+                                title: p.display().to_string(),
+                                text: fs::read_to_string(&p).unwrap_or_else(|e| format!("(cannot read: {e})")),
+                                scroll: 0,
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -375,7 +462,7 @@ impl App {
         let timer_style = if self.timer == "active" { Color::Green } else { Color::Yellow };
         f.render_widget(
             Line::from(vec![
-                Span::styled(" anacron-ui ", Style::new().bold().reversed()),
+                Span::styled(" anacron-tui ", Style::new().bold().reversed()),
                 Span::raw(format!("  {}   timer: ", self.paths.tab.display())),
                 Span::styled(&self.timer, Style::new().fg(timer_style).bold()),
             ]),
@@ -391,10 +478,19 @@ impl App {
                     Cell::from(j.period.clone()),
                     Cell::from(format!("{}m", j.delay)),
                     Cell::from(last_run(&self.paths, &j.id)),
-                    Cell::from(j.command.clone()).dim(),
+                    Cell::from(command_line(&j.command)),
                 ])
             })
             .collect();
+        let script = self.selected().and_then(|i| job_script(&self.jobs[i]));
+        let script_title = match &script {
+            Some(p) => Line::from(vec![
+                Span::raw(" script: "),
+                Span::styled(p.display().to_string(), Style::new().fg(Color::Cyan).underlined()),
+                Span::raw(" · o edit · s show ").dim(),
+            ]),
+            None => Line::default(),
+        };
         let table = Table::new(
             rows,
             [
@@ -408,14 +504,28 @@ impl App {
         .header(Row::new(["ID", "PERIOD", "DELAY", "LAST RUN", "COMMAND"]).style(Style::new().fg(Color::Cyan).bold()))
         .row_highlight_style(Style::new().bg(Color::DarkGray).add_modifier(Modifier::BOLD))
         .highlight_symbol("▶ ")
-        .block(Block::bordered().border_type(BorderType::Rounded).title(" Jobs "));
+        .block(Block::bordered().border_type(BorderType::Rounded).title(" Jobs ").title_bottom(script_title));
         f.render_stateful_widget(table, body, &mut self.table);
+        // Make file paths clickable (OSC 8). Only done in list mode: popups would cover them.
+        if matches!(self.mode, Mode::List) {
+            let buf = f.buffer_mut();
+            let tab = self.paths.tab.display().to_string();
+            hyperlink(buf, header, &tab, &file_url(&self.paths.tab));
+            if let Some(p) = &script {
+                hyperlink(buf, body, &p.display().to_string(), &file_url(p));
+            }
+            for j in &self.jobs {
+                for (shown, path) in command_files(&j.command) {
+                    hyperlink(buf, body, &shown, &file_url(&path));
+                }
+            }
+        }
         if self.jobs.is_empty() {
             let inner = body.inner(ratatui::layout::Margin::new(2, 2));
             f.render_widget(Paragraph::new("No jobs yet — press 'a' to add one.").dim(), inner);
         }
 
-        let keys = "a add  e edit  d delete  r run now  t install timer  v view file  q quit";
+        let keys = "a add  e edit  d delete  r run now  o edit script  s show script  t install timer  v view anacrontab  q quit";
         f.render_widget(
             Paragraph::new(vec![Line::from(self.status.as_str()).yellow(), Line::from(keys).dim()]),
             footer,
@@ -478,6 +588,37 @@ impl App {
     }
 }
 
+/// The command, dimmed, with the files it references underlined.
+fn command_line(cmd: &str) -> Line<'static> {
+    let files: Vec<String> = command_files(cmd).into_iter().map(|(s, _)| s).collect();
+    let mut spans = vec![];
+    let mut rest = cmd;
+    while let Some((pos, len)) = files.iter().filter_map(|s| rest.find(s.as_str()).map(|p| (p, s.len()))).min() {
+        spans.push(Span::raw(rest[..pos].to_string()).dim());
+        spans.push(Span::styled(rest[pos..pos + len].to_string(), Style::new().fg(Color::Cyan).underlined()));
+        rest = &rest[pos + len..];
+    }
+    spans.push(Span::raw(rest.to_string()).dim());
+    Line::from(spans)
+}
+
+/// Suspend the TUI, open `path` in $VISUAL / $EDITOR (vi if unset), then resume.
+fn edit_file(terminal: &mut DefaultTerminal, path: &Path) -> String {
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".into());
+    ratatui::restore();
+    // Through the shell, so EDITOR="code --wait" works.
+    let res = Command::new("sh").arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(path).status();
+    *terminal = ratatui::init();
+    let _ = terminal.clear();
+    match res {
+        Ok(s) if s.success() => format!("Edited {}", path.display()),
+        Ok(s) => format!("{editor} exited with {s}"),
+        Err(e) => format!("Could not start {editor}: {e}"),
+    }
+}
+
 fn centered(r: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(r.width);
     let h = h.min(r.height);
@@ -488,6 +629,9 @@ fn run(terminal: &mut DefaultTerminal) -> io::Result<()> {
     let mut app = App::new();
     loop {
         app.poll_running();
+        if let Some(path) = app.edit_request.take() {
+            app.status = edit_file(terminal, &path);
+        }
         terminal.draw(|f| app.draw(f))?;
         if event::poll(Duration::from_millis(200))? {
             if let Event::Key(k) = event::read()? {
@@ -504,4 +648,37 @@ fn main() -> io::Result<()> {
     let res = run(&mut terminal);
     ratatui::restore();
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn script_paths_are_detected_and_linked() {
+        let home = std::env::temp_dir().join(format!("anacron-tui-test-{}", std::process::id()));
+        fs::create_dir_all(home.join(".anacron/jobs")).unwrap();
+        fs::write(home.join(".anacron/jobs/demo.sh"), "echo hi\n").unwrap();
+        fs::write(
+            home.join(".anacron/anacrontab"),
+            "SHELL=/bin/bash\n\n1\t10\tdemo\t$HOME/.anacron/jobs/demo.sh >> $HOME/missing.log 2>&1\n",
+        )
+        .unwrap();
+        // SAFETY: single test touching the environment.
+        unsafe { std::env::set_var("HOME", &home) };
+
+        let mut app = App::new();
+        let script = home.join(".anacron/jobs/demo.sh");
+        assert_eq!(job_script(&app.jobs[0]), Some(script.clone()));
+        assert_eq!(command_files(&app.jobs[0].command).len(), 1, "missing log is not linked");
+
+        let mut term = Terminal::new(TestBackend::new(200, 12)).unwrap();
+        term.draw(|f| app.draw(f)).unwrap();
+        let url = file_url(&script);
+        let linked = term.backend().buffer().content().iter().filter(|c| c.symbol().contains(&url)).count();
+        // "$HOME/.anacron/jobs/demo.sh" in the command + full path in the footer title.
+        assert_eq!(linked, "$HOME/.anacron/jobs/demo.sh".len() + script.display().to_string().len());
+        fs::remove_dir_all(home).unwrap();
+    }
 }
